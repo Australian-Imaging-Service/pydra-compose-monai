@@ -35,9 +35,15 @@ class arg(base.Arg):
     path: str, optional
         The key path within the MONAI bundle config that this field corresponds to
         (e.g. "network_data_format/inputs/image"), by default it is None
+    channel: int, optional
+        For a field split out of a multi-channel bundle input (see
+        ``define(..., split_channels=True)``), the index of the channel it
+        supplies. Fields that share a ``path`` are passed to the bundle as one
+        list ordered by this index. None for an ordinary field.
     """
 
     path: str | None = attrs.field(default=None)
+    channel: int | None = attrs.field(default=None)
 
 
 @attrs.define(kw_only=True)

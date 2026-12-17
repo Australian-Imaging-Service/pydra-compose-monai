@@ -158,3 +158,23 @@ def test_task_bundle_kwarg_overrides_default(bundle_dir: Path, tmp_path: Path):
     TaskCls = monai.define(bundle_dir)
     task = TaskCls(bundle=str(other_bundle))
     assert task.bundle == str(other_bundle)
+
+
+def test_define_split_channels_task_has_channel_fields(make_synthetic_bundle):
+    bundle = make_synthetic_bundle(
+        metadata_overrides={
+            "network_data_format": {
+                "inputs": {
+                    "image": {
+                        "num_channels": 4,
+                        "channel_def": {"0": "T1c", "1": "T1", "2": "T2", "3": "FLAIR"},
+                    }
+                }
+            }
+        }
+    )
+    TaskCls = monai.define(bundle, split_channels=True)
+    fields = {f.name: f for f in get_fields(TaskCls)}
+    assert "image" not in fields
+    assert fields["T1c"].channel == 0
+    assert fields["FLAIR"].channel == 3

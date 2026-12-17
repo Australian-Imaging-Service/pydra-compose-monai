@@ -35,6 +35,7 @@ def define(
     auto_attribs: bool = True,
     name: str | None = None,
     xor: ty.Sequence[str | None] | ty.Sequence[ty.Sequence[str | None]] = (),
+    split_channels: bool = False,
 ) -> Task | ty.Callable[[str | type], Task[ty.Any]]:
     """
     Create an interface for a function or a class.
@@ -59,6 +60,10 @@ def define(
         Names of args that are exclusive mutually exclusive, which must include
         the name of the current field. If this list includes None, then none of the
         fields need to be set.
+    split_channels : bool
+        For a bundle path: give each multi-channel input one field per
+        ``channel_def`` entry (see :func:`parse_monai_spec`). The task passes
+        them to the bundle as one list in channel order.
 
     Returns
     -------
@@ -86,7 +91,9 @@ def define(
             spec_path = Path(wrapped) if not isinstance(wrapped, Path) else wrapped
             class_name = name or name_from_spec(spec_path)
             klass = None
-            parsed_inputs, parsed_outputs = parse_monai_spec(spec_path)
+            parsed_inputs, parsed_outputs = parse_monai_spec(
+                spec_path, split_channels=split_channels
+            )
 
             # Bundle root: metadata.json lives at <bundle_root>/configs/metadata.json,
             # so when spec_path is the file we go up two levels; when it's the dir we use it directly.

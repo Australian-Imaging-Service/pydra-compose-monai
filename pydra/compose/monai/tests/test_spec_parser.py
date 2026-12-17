@@ -397,3 +397,73 @@ def test_parse_scalar_output_type():
     'scalar' or 'classification' should map to a sensible Python type
     (float/int/list), not fall through to ty.Any."""
     raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# split_channels: one field per channel_def entry
+# ---------------------------------------------------------------------------
+
+BRATS_CHANNELS = {"0": "T1c", "1": "T1", "2": "T2", "3": "FLAIR"}
+
+
+def _multichannel_bundle(make_synthetic_bundle, channel_def: dict) -> Path:
+    return make_synthetic_bundle(
+        metadata_overrides={
+            "network_data_format": {
+                "inputs": {
+                    "image": {"num_channels": len(channel_def), "channel_def": channel_def}
+                }
+            }
+        }
+    )
+
+
+def test_split_channels_creates_one_field_per_channel(make_synthetic_bundle):
+    bundle = _multichannel_bundle(make_synthetic_bundle, BRATS_CHANNELS)
+    inputs, _ = parse_monai_spec(bundle, split_channels=True)
+    assert list(inputs) == ["T1c", "T1", "T2", "FLAIR"]
+    assert [f.channel for f in inputs.values()] == [0, 1, 2, 3]
+    assert all(f.path == "network_data_format/inputs/image" for f in inputs.values())
+
+
+def test_split_channels_off_keeps_single_image_field(make_synthetic_bundle):
+    bundle = _multichannel_bundle(make_synthetic_bundle, BRATS_CHANNELS)
+    inputs, _ = parse_monai_spec(bundle)
+    assert list(inputs) == ["image"]
+    assert inputs["image"].channel is None
+
+
+def test_split_channels_orders_by_index_not_json_order(make_synthetic_bundle):
+    bundle = _multichannel_bundle(
+        make_synthetic_bundle, {"2": "T2", "0": "T1c", "3": "FLAIR", "1": "T1"}
+    )
+    inputs, _ = parse_monai_spec(bundle, split_channels=True)
+    assert list(inputs) == ["T1c", "T1", "T2", "FLAIR"]
+    assert [f.channel for f in inputs.values()] == [0, 1, 2, 3]
+
+
+def test_split_channels_sanitises_names(make_synthetic_bundle):
+    bundle = _multichannel_bundle(
+        make_synthetic_bundle, {"0": "Tumor core", "1": "Whole tumor"}
+    )
+    inputs, _ = parse_monai_spec(bundle, split_channels=True)
+    assert list(inputs) == ["Tumor_core", "Whole_tumor"]
+
+
+def test_split_channels_rejects_colliding_names(make_synthetic_bundle):
+    bundle = _multichannel_bundle(make_synthetic_bundle, {"0": "T1 c", "1": "T1-c"})
+    with pytest.raises(ValueError, match="T1_c"):
+        parse_monai_spec(bundle, split_channels=True)
+
+
+def test_split_channels_without_multichannel_input_raises(synthetic_bundle_dir):
+    with pytest.raises(ValueError, match="no multi-channel input"):
+        parse_monai_spec(synthetic_bundle_dir, split_channels=True)
+
+
+def test_spec_fragment_split_channels_lists_channel_sources(make_synthetic_bundle):
+    from pydra.compose.monai.spec_parser import spec_fragment
+
+    bundle = _multichannel_bundle(make_synthetic_bundle, BRATS_CHANNELS)
+    fragment = spec_fragment(bundle, split_channels=True)
+    assert list(fragment["sources"]) == ["T1c", "T1", "T2", "FLAIR"]
