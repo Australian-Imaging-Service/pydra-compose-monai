@@ -189,9 +189,13 @@ def _first_input_stem(task) -> "str | None":
     Falls back to ``_stem_of`` when the type is unknown (e.g. ``ty.Any``),
     which handles compound extensions such as ``.nii.gz``.
     """
-    for field in get_fields(task):
-        if field.name in MonaiTask.BASE_ATTRS:
-            continue
+    fields = [f for f in get_fields(task) if f.name not in MonaiTask.BASE_ATTRS]
+    # With channel fields, MONAI names outputs after the first file of the
+    # list it loads, i.e. channel 0, whatever order the fields are declared in.
+    first_channel = [f for f in fields if getattr(f, "channel", None) == 0]
+    if first_channel:
+        fields = first_channel
+    for field in fields:
         val = getattr(task, field.name, None)
         if val is None or val is attrs.NOTHING:
             continue
@@ -324,7 +328,9 @@ class MonaiTask(base.Task[MonaiOutputsType]):
         )
 
     @staticmethod
-    def _build_data_entry(bundle_dir: Path, task: "MonaiTask") -> "dict[str, str]":
+    def _build_data_entry(
+        bundle_dir: Path, task: "MonaiTask"
+    ) -> "dict[str, str | list[str]]":
         """Map task input fields to the dataset keys the bundle expects.
 
         A bundle's preprocessing keys off its own ``image_key`` (commonly
@@ -332,15 +338,40 @@ class MonaiTask(base.Task[MonaiOutputsType]):
         bundle declares a single input and the task supplies a single value,
         the value is bound to the bundle's key so a differently-named field
         still reaches preprocessing instead of being silently ignored.
+
+        Channel fields (``define(..., split_channels=True)``) are gathered
+        under the bundle key named by their ``path``, as one list ordered by
+        ``channel`` -- never by declaration order -- which ``LoadImaged``
+        stacks channel-first.
         """
-        data_entry: dict[str, str] = {}
+        data_entry: dict[str, ty.Any] = {}
+        channels: dict[str, list[tuple[int, str, ty.Any]]] = {}
         for field in get_fields(task):
             if field.name in MonaiTask.BASE_ATTRS:
                 continue
             val = getattr(task, field.name, None)
             # Unset attrs fields hold the NOTHING sentinel, which is not None.
-            if val is not None and val is not attrs.NOTHING:
+            is_set = val is not None and val is not attrs.NOTHING
+            channel = getattr(field, "channel", None)
+            if channel is not None:
+                key = (field.path or field.name).rsplit("/", 1)[-1]
+                channels.setdefault(key, []).append(
+                    (channel, field.name, str(val) if is_set else None)
+                )
+            elif is_set:
                 data_entry[field.name] = str(val)
+
+        if channels:
+            for key, members in channels.items():
+                ordered = sorted(members)
+                for index, name, value in ordered:
+                    if value is None:
+                        raise ValueError(
+                            f"'{key}' needs channel {index} ('{name}') but it was "
+                            "not set"
+                        )
+                data_entry[key] = [value for _, _, value in ordered]
+            return data_entry
 
         if len(data_entry) != 1:
             return data_entry

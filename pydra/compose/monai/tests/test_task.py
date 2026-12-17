@@ -682,3 +682,90 @@ def test_from_job_uses_field_type_for_output_ext(make_synthetic_bundle, tmp_path
 
     outputs = TaskCls.Outputs._from_job(job)
     assert outputs.pred == expected
+
+
+# ---------------------------------------------------------------------------
+# split_channels: channel fields reach the bundle as one ordered list
+# ---------------------------------------------------------------------------
+
+SPLIT_INPUT = {
+    "network_data_format": {
+        "inputs": {
+            "image": {
+                "type": "generic",
+                "modality": "",
+                "num_channels": 4,
+                "channel_def": {"0": "T1c", "1": "T1", "2": "T2", "3": "FLAIR"},
+            }
+        }
+    }
+}
+CHANNEL_FILES = {"T1c": "/d/c_t1ce.nii.gz", "T1": "/d/c_t1.nii.gz",
+                 "T2": "/d/c_t2.nii.gz", "FLAIR": "/d/c_flair.nii.gz"}
+
+
+def _split_task_class(bundle, order=None):
+    """Build a split-channel task class, optionally declaring fields in `order`."""
+    if order is None:
+        return monai.define(bundle, split_channels=True)
+    from pydra.compose.base import build_task_class, ensure_field_objects
+    from pydra.compose.monai.fields import arg, out
+    from pydra.compose.monai.spec_parser import parse_monai_spec
+    from pydra.compose.monai.task import BUNDLE_HELP, MonaiOutputs
+
+    parsed_inputs, parsed_outputs = parse_monai_spec(bundle, split_channels=True)
+    inputs = {name: parsed_inputs[name] for name in order}
+    inputs["bundle"] = arg(name="bundle", type=object, help=BUNDLE_HELP, default=str(bundle))
+    inputs, outputs = ensure_field_objects(
+        arg_type=arg, out_type=out, inputs=inputs, outputs=parsed_outputs,
+        input_helps={}, output_helps={},
+    )
+    return build_task_class(MonaiTask, MonaiOutputs, inputs, outputs, name="Reordered")
+
+
+def test_data_entry_lists_split_channels_under_bundle_key(make_synthetic_bundle):
+    bundle = make_synthetic_bundle(metadata_overrides=SPLIT_INPUT)
+    task = _split_task_class(bundle)(bundle=str(bundle), **CHANNEL_FILES)
+    entry = MonaiTask._build_data_entry(bundle, task)
+    assert entry == {"image": ["/d/c_t1ce.nii.gz", "/d/c_t1.nii.gz",
+                               "/d/c_t2.nii.gz", "/d/c_flair.nii.gz"]}
+
+
+def test_data_entry_orders_by_channel_not_declaration(make_synthetic_bundle):
+    bundle = make_synthetic_bundle(metadata_overrides=SPLIT_INPUT)
+    TaskCls = _split_task_class(bundle, order=["FLAIR", "T1", "T2", "T1c"])
+    assert [f.name for f in get_fields(TaskCls)][:4] == ["FLAIR", "T1", "T2", "T1c"]
+    task = TaskCls(bundle=str(bundle), **CHANNEL_FILES)
+    entry = MonaiTask._build_data_entry(bundle, task)
+    assert entry["image"] == ["/d/c_t1ce.nii.gz", "/d/c_t1.nii.gz",
+                              "/d/c_t2.nii.gz", "/d/c_flair.nii.gz"]
+
+
+def test_data_entry_raises_naming_missing_channel(make_synthetic_bundle):
+    bundle = make_synthetic_bundle(metadata_overrides=SPLIT_INPUT)
+    files = {k: v for k, v in CHANNEL_FILES.items() if k != "T2"}
+    task = _split_task_class(bundle)(bundle=str(bundle), **files)
+    with pytest.raises(ValueError, match=r"'image'.*'T2'"):
+        MonaiTask._build_data_entry(bundle, task)
+
+
+def test_first_input_stem_with_split_channels_uses_channel_zero(
+    make_synthetic_bundle, tmp_path
+):
+    import nibabel as nib
+    import numpy as np
+    from pydra.compose.monai.task import _first_input_stem
+
+    files = {}
+    for name, stem in {"T1c": "c_t1ce", "T1": "c_t1", "T2": "c_t2", "FLAIR": "c_flair"}.items():
+        path = tmp_path / f"{stem}.nii.gz"
+        nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), np.float32), np.eye(4)), path)
+        files[name] = str(path)
+    # NiftiGz-typed, as brats_mri_segmentation declares (type: image, modality: MR)
+    typed = {"network_data_format": {"inputs": {"image": {
+        **SPLIT_INPUT["network_data_format"]["inputs"]["image"],
+        "type": "image", "modality": "MR"}}}}
+    bundle = make_synthetic_bundle(metadata_overrides=typed)
+    TaskCls = _split_task_class(bundle, order=["FLAIR", "T1", "T2", "T1c"])
+    task = TaskCls(bundle=str(bundle), **files)
+    assert _first_input_stem(task) == "c_t1ce"
