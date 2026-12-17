@@ -46,6 +46,7 @@ def _import_monai_bundle() -> types.ModuleType:
 
 def parse_monai_spec(
     spec_path: Path | str,
+    split_channels: bool = False,
 ) -> tuple[dict[str, arg], dict[str, out]]:
     """Parse a MONAI bundle metadata.json and return input/output field dicts.
 
@@ -54,6 +55,12 @@ def parse_monai_spec(
     spec_path : Path | str
         Path to a MONAI bundle ``metadata.json`` file, or to the bundle root
         directory (in which case ``configs/metadata.json`` is loaded).
+    split_channels : bool
+        Replace each input with ``num_channels > 1`` and a ``channel_def`` by
+        one field per channel, named after its ``channel_def`` entry and
+        declared in channel order. For bundles that load a multi-channel input
+        from a list of single-channel files. Raises ``ValueError`` if no input
+        qualifies.
 
     Returns
     -------
@@ -81,12 +88,31 @@ def parse_monai_spec(
     )
 
     parsed_inputs: dict[str, arg] = {}
+    split_any = False
     for key, spec in raw_inputs.items():
+        path = f"network_data_format/inputs/{key}"
+        if split_channels and _is_splittable(spec):
+            split_any = True
+            for name, field in _channel_fields(key, spec, path).items():
+                if name in parsed_inputs:
+                    raise ValueError(
+                        f"Channel field name {name!r} (from input {key!r}) "
+                        "collides with another input field"
+                    )
+                parsed_inputs[name] = field
+            continue
+        if key in parsed_inputs:
+            raise ValueError(f"Input {key!r} collides with a channel field name")
         parsed_inputs[key] = arg(
             name=key,
             type=_map_type(spec),
             help=_input_help(spec),
-            path=f"network_data_format/inputs/{key}",
+            path=path,
+        )
+    if split_channels and not split_any:
+        raise ValueError(
+            f"split_channels was requested but {spec_path} has no multi-channel "
+            "input with a channel_def"
         )
 
     parsed_outputs: dict[str, out] = {}
@@ -104,6 +130,53 @@ def parse_monai_spec(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _is_splittable(spec: dict) -> bool:
+    """Whether a ``network_data_format`` input can be split into channel fields."""
+    return int(spec.get("num_channels") or 1) > 1 and bool(spec.get("channel_def"))
+
+
+def _channel_field_name(label: str) -> str:
+    """Turn a ``channel_def`` label into a valid Python identifier."""
+    name = re.sub(r"\W+", "_", str(label)).strip("_")
+    if not name or name[0].isdigit():
+        name = f"ch_{name}"
+    return name
+
+
+def _channel_fields(key: str, spec: dict, path: str) -> dict[str, arg]:
+    """One mandatory field per ``channel_def`` entry, in channel order."""
+    channels = sorted((int(i), label) for i, label in spec["channel_def"].items())
+    # The list handed to the bundle must have exactly one file per network
+    # input channel; a short or gappy channel_def would build a task that
+    # passes too few channels and fails deep inside torch, or not at all.
+    expected = list(range(int(spec["num_channels"])))
+    if [index for index, _ in channels] != expected:
+        raise ValueError(
+            f"channel_def of input {key!r} must name channels "
+            f"{', '.join(map(str, expected))} to match num_channels="
+            f"{spec['num_channels']}, but names "
+            f"{', '.join(str(i) for i, _ in channels)}"
+        )
+    field_type = _map_type(spec)
+    base_help = _input_help(spec)
+    fields: dict[str, arg] = {}
+    for index, label in channels:
+        name = _channel_field_name(label)
+        if name in fields:
+            raise ValueError(
+                f"channel_def of input {key!r} gives two channels the field name "
+                f"{name!r}"
+            )
+        fields[name] = arg(
+            name=name,
+            type=field_type,
+            help=f"{label}: channel {index} of '{key}'. {base_help}",
+            path=path,
+            channel=index,
+        )
+    return fields
 
 
 def _map_type(spec: dict) -> type:
@@ -224,7 +297,9 @@ def _to_class_name(s: str) -> str:
     return name
 
 
-def spec_fragment(spec_path: Path | str) -> dict[str, dict[str, dict]]:
+def spec_fragment(
+    spec_path: Path | str, split_channels: bool = False
+) -> dict[str, dict[str, dict]]:
     """Serialize a MONAI bundle into a pipeline2app command fragment.
 
     Parses the bundle via :func:`parse_monai_spec` and emits a dict with
@@ -235,6 +310,9 @@ def spec_fragment(spec_path: Path | str) -> dict[str, dict[str, dict]]:
     ----------
     spec_path : Path | str
         Path to a MONAI bundle ``metadata.json`` or bundle root directory.
+    split_channels : bool
+        Passed to :func:`parse_monai_spec`, so ``sources`` lists one entry per
+        channel of each multi-channel input.
 
     Returns
     -------
@@ -243,7 +321,9 @@ def spec_fragment(spec_path: Path | str) -> dict[str, dict[str, dict]]:
            "sinks":   {name: {"datatype", "help", "path"}},
            "parameters": {}}``
     """
-    parsed_inputs, parsed_outputs = parse_monai_spec(spec_path)
+    parsed_inputs, parsed_outputs = parse_monai_spec(
+        spec_path, split_channels=split_channels
+    )
 
     sources = {
         name: {

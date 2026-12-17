@@ -47,7 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [3.9]
+        # requires-python is >=3.11, and ubuntu-latest no longer provides 3.9
+        python-version: ['3.12']
     steps:
     - uses: actions/checkout@v4
       with:
@@ -63,6 +64,15 @@ jobs:
       run: python -m build
     - name: Check distributions
       run: twine check dist/*
+    # hatch-vcs takes the version from git tags. If two tags point at one commit
+    # it can pick the wrong one, and the upload then "succeeds" without
+    # publishing the tagged version (as happened with v0.2.0).
+    - name: Verify built version matches tag
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
+      run: |
+        tag="${GITHUB_REF_NAME#v}"
+        built=$(ls dist/*.tar.gz | sed -E 's/.*pydra_compose_monai-(.*)\.tar\.gz/\1/')
+        [ "$tag" = "$built" ] || { echo "tag $tag != built $built"; exit 1; }
     - uses: actions/upload-artifact@v4
       with:
         name: distributions

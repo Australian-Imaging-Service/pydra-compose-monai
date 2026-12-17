@@ -189,9 +189,13 @@ def _first_input_stem(task) -> "str | None":
     Falls back to ``_stem_of`` when the type is unknown (e.g. ``ty.Any``),
     which handles compound extensions such as ``.nii.gz``.
     """
-    for field in get_fields(task):
-        if field.name in MonaiTask.BASE_ATTRS:
-            continue
+    fields = [f for f in get_fields(task) if f.name not in MonaiTask.BASE_ATTRS]
+    # With channel fields, MONAI names outputs after the first file of the
+    # list it loads, i.e. channel 0, whatever order the fields are declared in.
+    first_channel = [f for f in fields if getattr(f, "channel", None) == 0]
+    if first_channel:
+        fields = first_channel
+    for field in fields:
         val = getattr(task, field.name, None)
         if val is None or val is attrs.NOTHING:
             continue
@@ -202,6 +206,53 @@ def _first_input_stem(task) -> "str | None":
                 return Path(val).parent / Path(val).name.split('.')[0]
         return val.stem
     return None
+
+
+def _check_channel_geometry(data_entry: "dict[str, ty.Any]", atol: float = 1e-3) -> None:
+    """Require the files listed under each data-entry key to share one grid.
+
+    Only list values (channel inputs) are checked: every file must have the
+    first file's shape and, within ``atol``, its affine. A file nibabel cannot
+    open skips the check for that key with a warning, since MONAI may read
+    formats nibabel does not. nibabel is not a dependency of this package, so
+    without it the check is skipped with a warning.
+    """
+    import numpy as np
+
+    for key, paths in data_entry.items():
+        if not isinstance(paths, list) or len(paths) < 2:
+            continue
+        try:
+            import nibabel as nib
+        except ImportError:
+            logger.warning(
+                "Skipping the channel geometry check for '%s': nibabel is not "
+                "installed",
+                key,
+            )
+            continue
+        try:
+            images = [(p, nib.load(p)) for p in paths]
+        except Exception as exc:  # nibabel raises several types for unknown formats
+            logger.warning(
+                "Skipping the channel geometry check for '%s': %s", key, exc
+            )
+            continue
+        ref_path, ref = images[0]
+        ref_shape = ref.shape[:3]
+        for path, img in images[1:]:
+            if img.shape[:3] != ref_shape:
+                raise ValueError(
+                    f"Channels of '{key}' are on different grids: {Path(path).name} "
+                    f"has shape {img.shape[:3]} but {Path(ref_path).name} has "
+                    f"{ref_shape}"
+                )
+            if not np.allclose(img.affine, ref.affine, atol=atol):
+                raise ValueError(
+                    f"Channels of '{key}' are on different grids: the affine of "
+                    f"{Path(path).name} differs from that of {Path(ref_path).name}"
+                    f"\n{img.affine}\nvs\n{ref.affine}"
+                )
 
 
 BUNDLE_HELP = (
@@ -265,6 +316,11 @@ class MonaiTask(base.Task[MonaiOutputsType]):
         output_dir = Path(job.cache_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
+        # Channel inputs are stacked voxel for voxel, so a channel on another
+        # grid would give a confident but meaningless result. Checked here,
+        # not in _build_data_entry, which output resolution also calls.
+        _check_channel_geometry(self._build_data_entry(bundle_dir, job.task))
+
         workflow = self._build_workflow(bundle_dir, output_dir, job.task)
 
         logger.info("Running MONAI bundle inference from %s", bundle_dir)
@@ -324,7 +380,9 @@ class MonaiTask(base.Task[MonaiOutputsType]):
         )
 
     @staticmethod
-    def _build_data_entry(bundle_dir: Path, task: "MonaiTask") -> "dict[str, str]":
+    def _build_data_entry(
+        bundle_dir: Path, task: "MonaiTask"
+    ) -> "dict[str, str | list[str]]":
         """Map task input fields to the dataset keys the bundle expects.
 
         A bundle's preprocessing keys off its own ``image_key`` (commonly
@@ -332,15 +390,40 @@ class MonaiTask(base.Task[MonaiOutputsType]):
         bundle declares a single input and the task supplies a single value,
         the value is bound to the bundle's key so a differently-named field
         still reaches preprocessing instead of being silently ignored.
+
+        Channel fields (``define(..., split_channels=True)``) are gathered
+        under the bundle key named by their ``path``, as one list ordered by
+        ``channel`` -- never by declaration order -- which ``LoadImaged``
+        stacks channel-first.
         """
-        data_entry: dict[str, str] = {}
+        data_entry: dict[str, ty.Any] = {}
+        channels: dict[str, list[tuple[int, str, ty.Any]]] = {}
         for field in get_fields(task):
             if field.name in MonaiTask.BASE_ATTRS:
                 continue
             val = getattr(task, field.name, None)
             # Unset attrs fields hold the NOTHING sentinel, which is not None.
-            if val is not None and val is not attrs.NOTHING:
+            is_set = val is not None and val is not attrs.NOTHING
+            channel = getattr(field, "channel", None)
+            if channel is not None:
+                key = (field.path or field.name).rsplit("/", 1)[-1]
+                channels.setdefault(key, []).append(
+                    (channel, field.name, str(val) if is_set else None)
+                )
+            elif is_set:
                 data_entry[field.name] = str(val)
+
+        if channels:
+            for key, members in channels.items():
+                ordered = sorted(members)
+                for index, name, value in ordered:
+                    if value is None:
+                        raise ValueError(
+                            f"'{key}' needs channel {index} ('{name}') but it was "
+                            "not set"
+                        )
+                data_entry[key] = [value for _, _, value in ordered]
+            return data_entry
 
         if len(data_entry) != 1:
             return data_entry

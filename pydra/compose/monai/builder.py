@@ -35,6 +35,7 @@ def define(
     auto_attribs: bool = True,
     name: str | None = None,
     xor: ty.Sequence[str | None] | ty.Sequence[ty.Sequence[str | None]] = (),
+    split_channels: bool = False,
 ) -> Task | ty.Callable[[str | type], Task[ty.Any]]:
     """
     Create an interface for a function or a class.
@@ -59,6 +60,10 @@ def define(
         Names of args that are exclusive mutually exclusive, which must include
         the name of the current field. If this list includes None, then none of the
         fields need to be set.
+    split_channels : bool
+        For a bundle path: give each multi-channel input one field per
+        ``channel_def`` entry (see :func:`parse_monai_spec`). The task passes
+        them to the bundle as one list in channel order.
 
     Returns
     -------
@@ -86,7 +91,19 @@ def define(
             spec_path = Path(wrapped) if not isinstance(wrapped, Path) else wrapped
             class_name = name or name_from_spec(spec_path)
             klass = None
-            parsed_inputs, parsed_outputs = parse_monai_spec(spec_path)
+            parsed_inputs, parsed_outputs = parse_monai_spec(
+                spec_path, split_channels=split_channels
+            )
+            # Explicit fields win over the metadata. This is what makes
+            # structure(unstructure(cls)) lossless: unstructure records the
+            # fields (channel indices included) but not how define() was
+            # called, so re-deriving them from metadata.json would quietly
+            # turn split channel fields back into a single input.
+            if inputs is not None:
+                parsed_inputs = _explicit_fields(inputs, arg)
+                parsed_inputs.pop("bundle", None)
+            if outputs is not None:
+                parsed_outputs = _explicit_fields(outputs, out)
 
             # Bundle root: metadata.json lives at <bundle_root>/configs/metadata.json,
             # so when spec_path is the file we go up two levels; when it's the dir we use it directly.
@@ -129,3 +146,19 @@ def define(
             raise ValueError(f"wrapped must be a class or a str, not {wrapped!r}")
         return make(wrapped)
     return make
+
+
+def _explicit_fields(fields: ty.Any, field_type: type) -> dict[str, ty.Any]:
+    """Normalise explicit ``inputs``/``outputs`` to a name -> field mapping.
+
+    Accepts field objects, bare types, or the plain dicts ``unstructure``
+    produces, keyed by name or given as a list of named fields.
+    """
+    if not isinstance(fields, dict):
+        fields = {f.name if isinstance(f, field_type) else str(f): f for f in fields}
+    normalised: dict[str, ty.Any] = {}
+    for name, value in fields.items():
+        if isinstance(value, dict):
+            value = field_type(name=name, **value)
+        normalised[name] = value
+    return normalised
