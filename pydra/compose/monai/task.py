@@ -208,6 +208,53 @@ def _first_input_stem(task) -> "str | None":
     return None
 
 
+def _check_channel_geometry(data_entry: "dict[str, ty.Any]", atol: float = 1e-3) -> None:
+    """Require the files listed under each data-entry key to share one grid.
+
+    Only list values (channel inputs) are checked: every file must have the
+    first file's shape and, within ``atol``, its affine. A file nibabel cannot
+    open skips the check for that key with a warning, since MONAI may read
+    formats nibabel does not. nibabel is not a dependency of this package, so
+    without it the check is skipped with a warning.
+    """
+    import numpy as np
+
+    for key, paths in data_entry.items():
+        if not isinstance(paths, list) or len(paths) < 2:
+            continue
+        try:
+            import nibabel as nib
+        except ImportError:
+            logger.warning(
+                "Skipping the channel geometry check for '%s': nibabel is not "
+                "installed",
+                key,
+            )
+            continue
+        try:
+            images = [(p, nib.load(p)) for p in paths]
+        except Exception as exc:  # nibabel raises several types for unknown formats
+            logger.warning(
+                "Skipping the channel geometry check for '%s': %s", key, exc
+            )
+            continue
+        ref_path, ref = images[0]
+        ref_shape = ref.shape[:3]
+        for path, img in images[1:]:
+            if img.shape[:3] != ref_shape:
+                raise ValueError(
+                    f"Channels of '{key}' are on different grids: {Path(path).name} "
+                    f"has shape {img.shape[:3]} but {Path(ref_path).name} has "
+                    f"{ref_shape}"
+                )
+            if not np.allclose(img.affine, ref.affine, atol=atol):
+                raise ValueError(
+                    f"Channels of '{key}' are on different grids: the affine of "
+                    f"{Path(path).name} differs from that of {Path(ref_path).name}"
+                    f"\n{img.affine}\nvs\n{ref.affine}"
+                )
+
+
 BUNDLE_HELP = (
     "Path or name of the MONAI bundle to run (a bundle directory, a "
     "weights file inside one, or a Model Zoo bundle name such as "
@@ -268,6 +315,11 @@ class MonaiTask(base.Task[MonaiOutputsType]):
         bundle_dir = self._resolve_bundle_dir(job)
         output_dir = Path(job.cache_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Channel inputs are stacked voxel for voxel, so a channel on another
+        # grid would give a confident but meaningless result. Checked here,
+        # not in _build_data_entry, which output resolution also calls.
+        _check_channel_geometry(self._build_data_entry(bundle_dir, job.task))
 
         workflow = self._build_workflow(bundle_dir, output_dir, job.task)
 

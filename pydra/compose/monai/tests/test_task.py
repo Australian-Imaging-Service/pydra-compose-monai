@@ -769,3 +769,114 @@ def test_first_input_stem_with_split_channels_uses_channel_zero(
     TaskCls = _split_task_class(bundle, order=["FLAIR", "T1", "T2", "T1c"])
     task = TaskCls(bundle=str(bundle), **files)
     assert _first_input_stem(task) == "c_t1ce"
+
+
+# ---------------------------------------------------------------------------
+# _check_channel_geometry: channels must share a grid
+# ---------------------------------------------------------------------------
+
+
+def _nifti(path: Path, shape=(8, 8, 8), affine=None) -> str:
+    import nibabel as nib
+    import numpy as np
+
+    affine = np.eye(4) if affine is None else affine
+    nib.save(nib.Nifti1Image(np.zeros(shape, np.float32), affine), path)
+    return str(path)
+
+
+def _four(tmp_path, ext=".nii.gz", overrides=None):
+    """Four channel files on one grid; `overrides` maps index -> (shape, affine)."""
+    overrides = overrides or {}
+    files = []
+    for i in range(4):
+        shape, affine = overrides.get(i, ((8, 8, 8), None))
+        e = ext[i] if isinstance(ext, list) else ext
+        files.append(_nifti(tmp_path / f"ch{i}{e}", shape, affine))
+    return files
+
+
+def test_geometry_check_accepts_matching_grids(tmp_path):
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    _check_channel_geometry({"image": _four(tmp_path)})
+
+
+def test_geometry_check_rejects_shape_mismatch(tmp_path):
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    files = _four(tmp_path, overrides={2: ((8, 8, 7), None)})
+    with pytest.raises(ValueError, match="shape") as exc:
+        _check_channel_geometry({"image": files})
+    assert "ch2.nii.gz" in str(exc.value) and "ch0.nii.gz" in str(exc.value)
+
+
+def test_geometry_check_rejects_affine_mismatch(tmp_path):
+    import numpy as np
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    files = _four(tmp_path, overrides={1: ((8, 8, 8), np.diag([-1.0, 1, 1, 1]))})
+    with pytest.raises(ValueError, match="affine"):
+        _check_channel_geometry({"image": files})
+
+
+def test_geometry_check_tolerates_float_noise(tmp_path):
+    import numpy as np
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    noisy = np.eye(4)
+    noisy[:3, 3] += 1e-5
+    _check_channel_geometry({"image": _four(tmp_path, overrides={3: ((8, 8, 8), noisy)})})
+
+
+def test_geometry_check_accepts_mixed_nii_and_niigz(tmp_path):
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    files = _four(tmp_path, ext=[".nii", ".nii.gz", ".nii", ".nii.gz"])
+    _check_channel_geometry({"image": files})
+
+
+def test_geometry_check_skips_unreadable_files(tmp_path, caplog):
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    files = _four(tmp_path)
+    bogus = tmp_path / "ch1.mha"
+    bogus.write_text("not an image nibabel can read")
+    files[1] = str(bogus)
+    _check_channel_geometry({"image": files})
+    assert "geometry" in caplog.text.lower()
+
+
+def test_run_checks_geometry_before_building_workflow(
+    make_synthetic_bundle, tmp_path, monkeypatch
+):
+    from pydra.compose.monai.tests.conftest import FakeJob
+
+    bundle = make_synthetic_bundle(metadata_overrides=SPLIT_INPUT)
+    t1c, t1, t2, flair = _four(tmp_path, overrides={2: ((8, 8, 7), None)})
+    task = _split_task_class(bundle)(bundle=str(bundle), T1c=t1c, T1=t1, T2=t2, FLAIR=flair)
+
+    def must_not_build(*args, **kwargs):
+        raise AssertionError("workflow built before the geometry check")
+
+    monkeypatch.setattr(type(task), "_build_workflow", must_not_build)
+    with pytest.raises(ValueError, match="shape"):
+        task._run(FakeJob(task, tmp_path / "out"))
+
+
+def test_geometry_check_needs_no_nibabel_for_single_inputs(monkeypatch):
+    import sys
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    monkeypatch.setitem(sys.modules, "nibabel", None)  # import nibabel -> ImportError
+    _check_channel_geometry({"image": "/d/ct.nii.gz"})
+
+
+def test_geometry_check_without_nibabel_warns_and_skips(tmp_path, monkeypatch, caplog):
+    import sys
+    from pydra.compose.monai.task import _check_channel_geometry
+
+    files = _four(tmp_path, overrides={2: ((8, 8, 7), None)})
+    monkeypatch.setitem(sys.modules, "nibabel", None)
+    _check_channel_geometry({"image": files})
+    assert "nibabel" in caplog.text
