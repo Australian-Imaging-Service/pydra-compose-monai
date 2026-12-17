@@ -2,6 +2,7 @@
 
 These are slow / require torch / require network — gated behind pytest markers.
 """
+import os
 import pytest
 import numpy as np
 import nibabel as nib
@@ -102,3 +103,47 @@ def test_real_bundle_define_smoke(tmp_path):
 
     output_names = {f.name for f in get_fields(TaskCls.Outputs)}
     assert "pred" in output_names, f"expected 'pred' in output fields; got {output_names}"
+
+
+def _dice(pred: np.ndarray, ref: np.ndarray, labels: tuple) -> float:
+    p, r = np.isin(pred, labels), np.isin(ref, labels)
+    return 2 * (p & r).sum() / (p.sum() + r.sum())
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not (os.environ.get("BRATS_BUNDLE_DIR") and os.environ.get("FETS_CASE_DIR")),
+    reason="needs BRATS_BUNDLE_DIR (brats_mri_segmentation 0.5.5) and FETS_CASE_DIR",
+)
+def test_brats_split_channels_on_fets_case(tmp_path):
+    """brats_mri_segmentation run through split channel fields on a FeTS2022 case.
+
+    Reference (the bundle run by hand on FeTS2022_00100, CPU, 2026-12-17):
+    Dice TC 0.954, WT 0.971, ET 0.927.
+    """
+    from pydra.compose.monai.tests.conftest import FakeJob
+
+    bundle = Path(os.environ["BRATS_BUNDLE_DIR"])
+    case = Path(os.environ["FETS_CASE_DIR"])
+    prefix = case / case.name
+    files = {
+        "T1c": f"{prefix}_t1ce.nii.gz",
+        "T1": f"{prefix}_t1.nii.gz",
+        "T2": f"{prefix}_t2.nii.gz",
+        "FLAIR": f"{prefix}_flair.nii.gz",
+    }
+    TaskCls = monai.define(bundle, split_channels=True)
+    task = TaskCls(bundle=str(bundle), **files)
+    job = FakeJob(task, tmp_path / "out")
+
+    task._run(job)
+    outputs = TaskCls.Outputs._from_job(job)
+
+    pred_img = nib.load(str(outputs.pred))
+    pred = np.asarray(pred_img.dataobj)
+    ref = np.asarray(nib.load(f"{prefix}_seg.nii.gz").dataobj)
+    assert set(np.unique(pred)) <= {0, 1, 2, 4}
+    assert np.allclose(pred_img.affine, nib.load(files["T1c"]).affine)
+    assert _dice(pred, ref, (1, 4)) >= 0.95  # tumour core
+    assert _dice(pred, ref, (1, 2, 4)) >= 0.97  # whole tumour
+    assert _dice(pred, ref, (4,)) >= 0.92  # enhancing tumour
