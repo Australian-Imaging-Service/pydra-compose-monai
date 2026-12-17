@@ -178,3 +178,34 @@ def test_define_split_channels_task_has_channel_fields(make_synthetic_bundle):
     assert "image" not in fields
     assert fields["T1c"].channel == 0
     assert fields["FLAIR"].channel == 3
+
+
+BRATS_LIKE = {
+    "network_data_format": {
+        "inputs": {
+            "image": {
+                "num_channels": 4,
+                "channel_def": {"0": "T1c", "1": "T1", "2": "T2", "3": "FLAIR"},
+            }
+        }
+    }
+}
+
+
+def test_split_channels_survives_unstructure_structure(make_synthetic_bundle):
+    from pydra.utils import structure, unstructure
+
+    bundle = make_synthetic_bundle(metadata_overrides=BRATS_LIKE)
+    cls2 = structure(unstructure(monai.define(bundle, split_channels=True)))
+    fields = {f.name: f for f in get_fields(cls2) if f.name != "bundle"}
+    assert list(fields) == ["T1c", "T1", "T2", "FLAIR"]
+    assert [f.channel for f in fields.values()] == [0, 1, 2, 3]
+    assert {f.path for f in fields.values()} == {"network_data_format/inputs/image"}
+
+
+def test_inline_task_dict_with_split_channels_structures(make_synthetic_bundle):
+    from pydra.utils import structure
+
+    bundle = make_synthetic_bundle(metadata_overrides=BRATS_LIKE)
+    cls = structure({"type": "monai", "bundle": str(bundle), "split_channels": True})
+    assert {f.name: f.channel for f in get_fields(cls)}["T1c"] == 0
