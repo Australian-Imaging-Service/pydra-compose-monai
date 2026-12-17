@@ -148,6 +148,17 @@ def _channel_field_name(label: str) -> str:
 def _channel_fields(key: str, spec: dict, path: str) -> dict[str, arg]:
     """One mandatory field per ``channel_def`` entry, in channel order."""
     channels = sorted((int(i), label) for i, label in spec["channel_def"].items())
+    # The list handed to the bundle must have exactly one file per network
+    # input channel; a short or gappy channel_def would build a task that
+    # passes too few channels and fails deep inside torch, or not at all.
+    expected = list(range(int(spec["num_channels"])))
+    if [index for index, _ in channels] != expected:
+        raise ValueError(
+            f"channel_def of input {key!r} must name channels "
+            f"{', '.join(map(str, expected))} to match num_channels="
+            f"{spec['num_channels']}, but names "
+            f"{', '.join(str(i) for i, _ in channels)}"
+        )
     field_type = _map_type(spec)
     base_help = _input_help(spec)
     fields: dict[str, arg] = {}

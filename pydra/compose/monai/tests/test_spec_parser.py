@@ -467,3 +467,19 @@ def test_spec_fragment_split_channels_lists_channel_sources(make_synthetic_bundl
     bundle = _multichannel_bundle(make_synthetic_bundle, BRATS_CHANNELS)
     fragment = spec_fragment(bundle, split_channels=True)
     assert list(fragment["sources"]) == ["T1c", "T1", "T2", "FLAIR"]
+
+
+def test_split_channels_rejects_channel_def_not_covering_num_channels(make_synthetic_bundle):
+    bundle = make_synthetic_bundle(metadata_overrides={"network_data_format": {
+        "inputs": {"image": {"num_channels": 4,
+                             "channel_def": {"0": "T1c", "1": "T1"}}}}})
+    with pytest.raises(ValueError, match="num_channels"):
+        parse_monai_spec(bundle, split_channels=True)
+
+
+def test_split_channels_rejects_gaps_in_channel_indices(make_synthetic_bundle):
+    bundle = make_synthetic_bundle(metadata_overrides={"network_data_format": {
+        "inputs": {"image": {"num_channels": 3,
+                             "channel_def": {"0": "A", "1": "B", "3": "C"}}}}})
+    with pytest.raises(ValueError, match="0, 1, 2"):
+        parse_monai_spec(bundle, split_channels=True)
